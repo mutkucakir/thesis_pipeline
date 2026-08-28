@@ -3,10 +3,11 @@ Optical Imaging ROI Processing & Quantitative Concentration Analysis Pipeline
 -----------------------------------------------------------------------------
 This script processes optical Region of Interest (ROI) images to extract raw channel 
 intensities, computes optical absorbance/density using reference blank values, and 
-applies fluorophore- and chromophore-specific calibration equations (Power Law & Linear) 
+applies fluorophore- and chromophore-specific calibration equations (Power Law Models)
 to quantify absolute concentrations (in uM) for:
-  - Oxy-hemoglobin (HbO2) [Power Law model via optical absorbance]
-  - Deoxy-hemoglobin (dHb) [Linear models under N2 or Sodium Dithionite conditions]
+  - Oxy-hemoglobin (HbO2) [Power Law model: I_HbO2 = 0.1156 * C^0.3379, R^2=0.9981]
+  - Deoxy-hemoglobin (dHb - SDT) [Power Law model: I_dHb(SDT) = 0.0531 * C^0.5270, R^2=0.9886]
+  - Deoxy-hemoglobin (dHb - N2) [Power Law model: I_dHb(N2) = 0.1567 * C^0.2830, R^2=0.9429]
   - NADH & FAD coenzymes [Power Law models via net fluorescence intensity]
 
 Output:
@@ -59,8 +60,9 @@ TYPE_MAPPING = {
 
 def calibrate_value(fluor_type, intensity, absorbance=None):
     """
-    Converts raw mean intensity or optical absorbance into absolute concentration (x in uM)
-    using empirically derived calibration models.
+    Converts raw mean intensity or optical absorbance into absolute concentration (C in uM)
+    using empirically derived Power Law calibration models:
+        y = a * C^b  =>  C = (y / a)^(1 / b)
 
     Parameters:
         fluor_type (str): Target biomolecule identifier ('oksi', 'deoksi_n2', 'deoksi_sodyumdithionite', 'nadh', 'fad').
@@ -73,14 +75,13 @@ def calibrate_value(fluor_type, intensity, absorbance=None):
     intensity = float(intensity)
 
     # ---------------------------------------------------------------------
-    # A. Hemoglobin Species (Absorption Spectroscopy Calibration)
+    # A. Hemoglobin Species (Absorption Spectroscopy Calibration - Power Law)
     # ---------------------------------------------------------------------
     if absorbance is not None:
         y_val = absorbance
 
-        # 1. Oxy-hemoglobin (HbO2): POWER LAW MODEL
-        # Formula: y = a * x^b  =>  x = (y / a)^(1 / b)
-        # Parameters: a = 0.1156, b = 0.3379
+        # 1. Oxy-hemoglobin (HbO2): POWER LAW MODEL (Equation 6)
+        # Formula: y = 0.1156 * C^0.3379  =>  C = (y / 0.1156)^(1 / 0.3379)
         if fluor_type.lower().startswith('oksi'):
             a = 0.1156
             b = 0.3379
@@ -94,34 +95,42 @@ def calibrate_value(fluor_type, intensity, absorbance=None):
             except (ZeroDivisionError, OverflowError, ValueError):
                 return 0.0
 
-        # 2. Deoxy-hemoglobin (dHb - Nitrogen Anoxia Standard): LINEAR MODEL
-        # Formula: y = intercept + slope * x  =>  x = (y - intercept) / slope
-        # Parameters: intercept = 0.1307, slope = 0.0024
+        # 2. Deoxy-hemoglobin (dHb - Nitrogen Anoxia Standard): POWER LAW MODEL (Equation 8)
+        # Formula: y = 0.1567 * C^0.2830  =>  C = (y / 0.1567)^(1 / 0.2830)
         elif fluor_type == 'deoksi_n2':
-            intercept = 0.1307
-            slope = 0.0024
+            a = 0.1567
+            b = 0.2830
 
-            if y_val <= intercept:
+            if y_val <= 0:
                 return 0.0
-            return (y_val - intercept) / slope
 
-        # 3. Deoxy-hemoglobin (dHb - Sodium Dithionite Fully Reduced Standard): LINEAR MODEL
-        # Formula: y = intercept + slope * x  =>  x = (y - intercept) / slope
-        # Parameters: intercept = 0.1815, slope = 0.0039
+            try:
+                x_val = (y_val / a) ** (1.0 / b)
+                return max(x_val, 0.0)
+            except (ZeroDivisionError, OverflowError, ValueError):
+                return 0.0
+
+        # 3. Deoxy-hemoglobin (dHb - Sodium Dithionite Standard): POWER LAW MODEL (Equation 7)
+        # Formula: y = 0.0531 * C^0.5270  =>  C = (y / 0.0531)^(1 / 0.5270)
         elif fluor_type == 'deoksi_sodyumdithionite':
-            intercept = 0.1815
-            slope = 0.0039
+            a = 0.0531
+            b = 0.5270
 
-            if y_val <= intercept:
+            if y_val <= 0:
                 return 0.0
-            return (y_val - intercept) / slope
+
+            try:
+                x_val = (y_val / a) ** (1.0 / b)
+                return max(x_val, 0.0)
+            except (ZeroDivisionError, OverflowError, ValueError):
+                return 0.0
 
     # ---------------------------------------------------------------------
     # B. Fluorophores: NADH & FAD (Fluorescence Emission Calibration)
     # ---------------------------------------------------------------------
     else:
         # FAD Fluorophore: POWER LAW MODEL
-        # Formula: y = 1.3126 * x^0.9683
+        # Formula: y = 1.3126 * C^0.9683
         if fluor_type.lower().startswith('fad'):
             a = 1.3126
             b = 0.9683
@@ -132,7 +141,7 @@ def calibrate_value(fluor_type, intensity, absorbance=None):
             return max(x_val, 0.0)
 
         # NADH Fluorophore: POWER LAW MODEL
-        # Formula: y = 0.9251 * x^1.0933
+        # Formula: y = 0.9251 * C^1.0933
         elif fluor_type.lower().startswith('nadh'):
             a = 0.9251
             b = 1.0933
@@ -153,8 +162,6 @@ def parse_filename(filename):
     """
     Parses ROI image filenames using Regular Expressions (RegEx) to extract experimental metadata:
     Subject/Group ID, Timepoint, Target Biomolecule, and ROI Index.
-
-    Supported patterns include multi-format string conventions (e.g., 'Group1_t0_nadh_roi1').
     """
     norm_filename = filename.lower().replace('-', '_').replace(',', '_')
 
@@ -300,13 +307,12 @@ for roi_file in natsorted(os.listdir(roi_folder)):
     absorbance_val = np.nan
     calibrated_val = np.nan
 
-    # Case A: Deoxy-hemoglobin (Evaluated against both N2 and Na2S2O4 standards)
+    # Case A: Deoxy-hemoglobin (Evaluated against both N2 and SDT Power Law standards)
     if fluor_type_standard == 'deoksi':
 
         # 1. Deoxy-hemoglobin under Nitrogen (N2) Calibration
         blank_val_n2 = BLANK_INTENSITIES.get('deoksi_n2', np.nan)
         if blank_val_n2 > 0:
-            # Optical Absorbance (Beer-Lambert): A = -log10(I / I_0)
             absorbance_val_n2 = -np.log10(mean_val / blank_val_n2)
             calibrated_val_n2 = calibrate_value('deoksi_n2', mean_val, absorbance_val_n2)
         else:
@@ -325,7 +331,7 @@ for roi_file in natsorted(os.listdir(roi_folder)):
             "Blank Intensity": blank_val_n2
         })
 
-        # 2. Deoxy-hemoglobin under Sodium Dithionite Calibration
+        # 2. Deoxy-hemoglobin under Sodium Dithionite (SDT) Calibration
         blank_val_sod = BLANK_INTENSITIES.get('deoksi_sodyumdithionite', np.nan)
         if blank_val_sod > 0:
             absorbance_val_sod = -np.log10(mean_val / blank_val_sod)
@@ -371,7 +377,6 @@ for roi_file in natsorted(os.listdir(roi_folder)):
     # Case C: Metabolic Fluorophores (NADH / FAD via background-subtracted intensity)
     else:
         blank_val = BLANK_INTENSITIES.get(fluor_type_standard, 0)
-        # Net emission intensity: I_net = max(I_raw - I_blank, 0)
         normalized_intensity = max(calculated_intensity - blank_val, 0)
         calibrated_val = calibrate_value(fluor_type_standard, normalized_intensity)
 
@@ -382,7 +387,7 @@ for roi_file in natsorted(os.listdir(roi_folder)):
             "ROI Name": f"ROI{roi_number}",
             "Mean Raw Intensity": mean_val,
             "Raw Intensity SD": std_val,
-            "Optical Density / Absorbance": np.nan,  # Not applicable to direct fluorophores
+            "Optical Density / Absorbance": np.nan,
             "Calibrated Concentration (uM)": calibrated_val,
             "Blank Intensity": blank_val
         })
