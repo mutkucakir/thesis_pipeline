@@ -1,0 +1,19 @@
+# Python 3.14 ile kullanıldı (tezphd sanal ortamındaki sürümler)
+numpy==2.4.4
+pandas==3.0.2
+scipy==1.17.1
+scikit-learn==1.8.0
+scikit-image==0.26.0
+scikit-posthocs==0.13.0
+statsmodels==0.14.6
+opencv-python==4.13.0.92
+matplotlib==3.10.8
+seaborn==0.13.2
+pillow==12.2.0
+ImageHash==4.3.2
+natsort==8.4.0
+tqdm==4.67.3
+openpyxl==3.1.5
+xlsxwriter>=3.2          # yalnız pivottable_organizer.py; ortamda kurulu değildi
+torch==2.11.0            # isteğe bağlı: FSIM ve GMSD için
+piq==0.8.0               # isteğe bağlı: FSIM ve GMSD için
