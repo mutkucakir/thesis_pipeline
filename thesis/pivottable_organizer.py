@@ -1,18 +1,41 @@
+# -*- coding: utf-8 -*-
 """
-Optical Biomarker Data Restructuring & Excel Pivot Table Generation Pipeline
-----------------------------------------------------------------------------
-This script converts raw long-format optical imaging ROI outputs into structured, 
-wide-format Excel sheets segregated by individual Region of Interest (ROI).
+===============================================================================
+ ROI SONUÇLARININ GENİŞ TABLOYA (PİVOT) DÖNÜŞTÜRÜLMESİ
+===============================================================================
 
-Workflow & Standardizations:
-  1. Column Renaming & Standardization: Standardizes raw optical parameter headers 
-     (e.g., Raw Intensity, Calibrated Concentration, Optical Density) and timepoints.
-  2. Analyte Filtering: Isolates valid metabolic and chromophore biomarkers (NADH, FAD, HbO2, dHb).
-  3. Pivot Transformation (Long-to-Wide): Reshapes multi-ROI datasets to pair subjects 
-     with longitudinal timepoint measurements (T0, T1, T2) across both raw intensity 
-     and calibrated concentration (uM) metrics.
-  4. Multi-Sheet Export: Generates a multi-tab workbook (.xlsx) where each tab 
-     corresponds to an individual ROI sheet structured for downstream statistical software (e.g., SPSS, Prism).
+ AMAÇ
+   Uzun biçimli ROI sonuç tablosu (her satır bir hayvan × zaman × analit ×
+   ROI) Prism/SPSS'e aktarılabilecek geniş biçime çevrilir: her ROI ayrı bir
+   sayfa, her satır bir hayvan, sütunlar analit × zaman noktası.
+
+ İŞLEM
+   1. Türkçe sütun başlıkları standart adlara çevrilir; analit küçük harfe,
+      zaman noktası büyük harfe dönüştürülür.
+   2. Yalnız NADH, FAD, oksi ve deoksi satırları alınır (adında bu ifadeler
+      geçen tüm analitler; ör. deoksi_n2 ve deoksi_sodyumdithionite).
+   3. Her ROI için pivot: satır = hayvan, sütun = analit × zaman; değerler
+      kalibre derişim (µM) ve ham ortalama şiddet. Aynı hücreye birden fazla
+      satır düşerse ortalaması alınır (pivot_table varsayılanı).
+   4. Hayvan kimliği son '_' işaretinden bölünerek 'Group Identifier' ve
+      'Subject No' sütunlarına ayrılır (ör. 'IRP_3' → 'IRP', '3').
+   5. Sütun sırası: önce kalibre derişimler, sonra ham şiddetler.
+
+ GİRDİ
+   'Sheet1' sayfasında şu Türkçe başlıkları taşıyan Excel dosyası:
+     'Grup Adı, Hayvan No', 'Zaman Noktası', 'Parametre', 'ROI Adı',
+     'Ham Yoğunluk (ortalama)', 'Kalibre Edilmiş Değer (μM)', ...
+   ÖNEMLİ: Fluoro_Intensity_Calibration.py'nin şu anki çıktısı İngilizce
+   başlıklar kullanır ('Group Identifier / Subject ID', 'Time Point', ...).
+   Bu betik o çıktıyı doğrudan okumaz; sütun adları eşleştirilmeden
+   çalıştırılırsa hata verir.
+
+ ÇIKTI
+   Structured_Optical_Biomarker_Dataset.xlsx : her ROI için bir sayfa
+
+ GEREKSİNİMLER
+   numpy, pandas, xlsxwriter
+===============================================================================
 """
 
 import os
@@ -21,15 +44,15 @@ import numpy as np
 import pandas as pd
 
 # =========================================================================
-# --- CONFIGURATION & PLACEHOLDER DIRECTORIES ---
+# --- AYARLAR ---
 # =========================================================================
 
-# Set local filepath to raw optical calibration output file
+# Uzun biçimli ROI sonuç dosyasının yolu
 file_path = r"path/to/your/calibration_data.xlsx"
 output_file_path = "Structured_Optical_Biomarker_Dataset.xlsx"
 
 try:
-    # Read raw Excel sheet and standardize core column headers
+    # Dosyanın okunması ve sütun adlarının standartlaştırılması
     df_raw = pd.read_excel(file_path, sheet_name='Sheet1')
     
     df_raw.rename(columns={
@@ -44,27 +67,27 @@ try:
         'Blank Yoğunluğu': 'Blank_Intensity'
     }, inplace=True)
 
-    # Standardize string capitalization
+    # Analit küçük harf, zaman noktası büyük harf
     df_raw['Analyte_Type'] = df_raw['Analyte_Type'].str.lower()
     df_raw['Timepoint'] = df_raw['Timepoint'].str.upper()
 
-    # Filter target optical analytes (NADH, FAD, Oxy-hemoglobin, Deoxy-hemoglobin)
+    # Yalnız NADH, FAD, oksi ve deoksi satırları
     valid_params = df_raw['Analyte_Type'].str.contains('nadh|fad|oksi|deoksi', regex=True, na=False)
     df_filtered = df_raw[valid_params].copy()
 
-    # Extract unique experiment metadata parameters
+    # Hayvan, ROI ve zaman noktası listeleri
     unique_animals = df_filtered['Group_Subject_ID'].unique()
     unique_rois = df_filtered['ROI_Name'].unique()
     unique_time_points = df_filtered['Timepoint'].unique()
 
-    # Initialize multi-tab Excel Writer engine
+    # Çok sayfalı Excel yazıcı
     with pd.ExcelWriter(output_file_path, engine='xlsxwriter') as writer:
         
-        # Iterate and restructure dataset per discrete ROI
+        # Her ROI ayrı sayfaya
         for roi in unique_rois:
             df_roi_specific = df_filtered[df_filtered['ROI_Name'] == roi].copy()
 
-            # Reshape long-format data into wide-format pivot table
+            # Uzun → geniş biçim (satır: hayvan; sütun: analit × zaman)
             df_wide = df_roi_specific.pivot_table(
                 index=['Group_Subject_ID'],
                 columns=['Analyte_Type', 'Timepoint'],
@@ -72,11 +95,11 @@ try:
                 dropna=False
             )
 
-            # Flatten multi-level pivot column headers into single-string identifiers
+            # Çok düzeyli sütun başlıkları 'değer - analit - zaman' biçiminde tek metne çevrilir
             df_wide.columns = [' - '.join(col).strip() for col in df_wide.columns]
             df_wide.reset_index(inplace=True)
 
-            # Construct subject skeleton DataFrame and merge pivoted data
+            # Tüm hayvanlar listelenir (o ROI'de verisi olmayanlar boş kalır)
             output_df = pd.merge(
                 pd.DataFrame(unique_animals, columns=['Group_Subject_ID']), 
                 df_wide,
@@ -84,11 +107,11 @@ try:
                 how='left'
             )
 
-            # Split combined Subject string into discrete 'Group ID' and 'Subject No'
+            # Hayvan kimliği son '_' işaretinden grup ve hayvan numarasına bölünür
             output_df[['Group Identifier', 'Subject No']] = output_df['Group_Subject_ID'].str.rsplit('_', n=1, expand=True)
             output_df.drop(columns=['Group_Subject_ID'], inplace=True)
 
-            # Rename columns to publication-ready English headers
+            # Sütun adları okunur biçime çevrilir (ör. 'Calibrated NADH (uM) - T1')
             renamed_cols = {}
             for col in output_df.columns:
                 if ' - ' in col:
@@ -105,11 +128,11 @@ try:
             
             output_df.rename(columns=renamed_cols, inplace=True)
 
-            # Re-order final output columns logically
+            # Sütun sırası: hayvan no, grup, kalibre derişimler, ham şiddetler
             final_cols_order = ['Subject No', 'Group Identifier']
             unique_roi_params = df_roi_specific['Analyte_Type'].unique()
 
-            # Populate ordered column list: Calibrated concentrations first, followed by Raw Intensities
+            # Her değer türü için analit × zaman sırasıyla
             for val_type_prefix in ['Calibrated', 'Raw Intensity']:
                 for param in unique_roi_params:
                     for time in unique_time_points:
@@ -121,7 +144,7 @@ try:
                         if col_name in output_df.columns:
                             final_cols_order.append(col_name)
 
-            # Write finalized ROI wide-table to dedicated worksheet tab
+            # ROI tablosu kendi sayfasına yazılır
             output_df[final_cols_order].to_excel(writer, sheet_name=str(roi), index=False)
             print(f"[SUCCESS] Wide-table for '{roi}' compiled into worksheet tab '{roi}'.")
 

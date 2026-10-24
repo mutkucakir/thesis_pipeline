@@ -1,18 +1,47 @@
+# -*- coding: utf-8 -*-
 """
-Spectrophotometric Absorbance Map Generation & Calibration Pipeline (577 nm)
------------------------------------------------------------------------------
-This script processes optical imaging datasets against a reference blank buffer 
-image to compute 2D spatial log-absorbance maps based on the Beer-Lambert law:
-  
-                     A(x, y) = -log10( (I_sample(x, y) + eps) / (I_blank(x, y) + eps) )
+===============================================================================
+ KALİBRASYON GÖRÜNTÜLERİNDEN SOĞURBANLIK HESABI (Hb STANDARTLARI)
+===============================================================================
 
-Methodological Highlights:
-  1. Green Channel Isolation (577 nm): Corresponding to the specific absorption peak 
-     of Oxy-hemoglobin (HbO2) within the visible spectrum.
-  2. Spatial Gaussian Filtering: Applied to both sample and blank images to suppress 
-     high-frequency shot noise prior to logarithmic transformation.
-  3. Quantitative Data Export: Aggregates mean optical absorbance across varying 
-     biomolecular concentrations into a structured Excel workbook (.xlsx) for calibration curve fitting.
+ AMAÇ
+   Farklı derişimlerdeki Hb standart çözeltilerinin GOGS görüntülerinden,
+   kör (tampon) görüntüsüne göre soğurbanlık hesaplanır. Çıkan derişim–
+   soğurbanlık tablosu Calibration_Validation.py'deki eğriler için kullanılır.
+
+ YÖNTEM
+   1. Kör görüntü örnek görüntüyle aynı boyutta değilse yeniden örneklenir.
+   2. Örnek ve kör görüntüye 5×5 Gauss filtresi uygulanır.
+   3. Piksel bazında soğurbanlık (Beer-Lambert):
+        A(x, y) = −log₁₀[ (I_örnek(x, y) + ε) / (I_kör(x, y) + ε) ],  ε = 1e-6
+      iki şekilde hesaplanır: yeşil kanal (577 nm filtre görüntüsü için
+      kullanılan kanal) ve gri ton.
+   4. Görüntünün TÜM pikselleri üzerinden ortalama soğurbanlık alınır
+      (ROI ya da maske yoktur).
+   NOT: Bu betikte önce piksel soğurbanlıkları hesaplanıp ortalaması
+   alınır. Fluoro_Intensity_Calibration.py ise dokuda önce ROI ortalama
+   şiddetini alıp sonra −log₁₀(I/I₀) uygular ve I₀ olarak sabit kör
+   değerlerini kullanır. Görüntü homojen olduğunda iki yol birbirine çok
+   yakın sonuç verir.
+
+ GİRDİ
+   - Örnek görüntülerin klasörü (pencereyle seçilir). Dosya adı yalnızca
+     derişim değeri olmalıdır (ör. '37.5.png'); sayıya çevrilemeyen adlar
+     NaN derişimle yazılır.
+   - Kör (tampon) görüntüsü (pencereyle seçilir; aynı klasördeyse analizden
+     çıkarılır).
+
+ ÇIKTI (örnek klasörüne)
+   abs_conversion.xlsx : derişime göre azalan sırada; her görüntü için yeşil
+                         kanal ve gri ton ortalama soğurbanlığı ile örnek ve
+                         kör ortalama şiddetleri
+   log_absorbance/     : görsel kontrol için soğurbanlık haritaları (.jpg;
+                         her harita kendi en büyük değerine göre 0–255'e
+                         ölçeklenir, negatif değerler 0'a kırpılır)
+
+ GEREKSİNİMLER
+   opencv-python, numpy, pandas, tkinter, openpyxl
+===============================================================================
 """
 
 import os
@@ -22,21 +51,21 @@ import pandas as pd
 import tkinter as tk
 from tkinter import filedialog
 
-# Suppress default Tkinter main window
+# Boş Tkinter ana penceresi gizlenir
 root = tk.Tk()
 root.withdraw()
 
 # =========================================================================
-# --- 1. DIRECTORY & REFERENCE FILE SELECTION ---
+# --- 1. KLASÖR VE KÖR GÖRÜNTÜ SEÇİMİ ---
 # =========================================================================
 
-# Select folder containing raw sample images at different concentrations
+# Farklı derişimlerdeki örnek görüntülerinin klasörü
 directory = filedialog.askdirectory(title="Select Sample Image Directory")
 if not directory:
     print("[INFO] No directory selected. Exiting execution.")
     exit()
 
-# Select reference blank (buffer/vehicle) image file for baseline intensity (I_0)
+# Kör (tampon) görüntüsü: I₀
 blank_buffer_path = filedialog.askopenfilename(
     title="Select Reference Blank (Buffer) Image",
     filetypes=[("Image Files", "*.jpg;*.png;*.tif;*.jpeg;*.bmp;*.tiff")]
@@ -46,29 +75,28 @@ if not blank_buffer_path:
     exit()
 
 # =========================================================================
-# --- 2. CONFIGURATION & PREPROCESSING PARAMETERS ---
+# --- 2. AYARLAR ---
 # =========================================================================
 
-# 2D Gaussian Kernel Dimensions for spatial smoothing
-# Reduces camera pixel noise and stabilizes pixel ratio calculations (Must be odd integers)
+# Gauss filtresi çekirdeği (tek sayı olmalı); piksel gürültüsünü azaltır
 BLUR_KERNEL = (5, 5)
 
-# Small numerical offset to prevent zero-division or log(0) undefined errors
+# Sıfıra bölme ve log(0) için küçük sabit
 EPSILON = 1e-6
 
-# Load reference blank image
+# Kör görüntünün okunması
 blank_buffer = cv2.imread(blank_buffer_path)
 if blank_buffer is None:
     raise FileNotFoundError(f"Failed to load reference blank image from: {blank_buffer_path}")
 
-# Filter target sample images, excluding the reference blank file itself
+# Örnek görüntüler (kör dosyası aynı klasördeyse hariç tutulur)
 image_files = [
     os.path.join(directory, f) for f in os.listdir(directory)
     if f.lower().endswith(('.jpg', '.png', '.tif', '.jpeg', '.bmp', '.tiff'))
     and os.path.abspath(os.path.join(directory, f)) != os.path.abspath(blank_buffer_path)
 ]
 
-# Destination directory for spatial log-absorbance visual maps
+# Soğurbanlık haritalarının kaydedileceği alt klasör
 output_dir = os.path.join(directory, "log_absorbance")
 os.makedirs(output_dir, exist_ok=True)
 
@@ -76,7 +104,7 @@ results = []
 print("\n--- Starting Absorbance Extraction & Processing Loop ---\n")
 
 # =========================================================================
-# --- 3. BATCH ABSORBANCE PROCESSING LOOP ---
+# --- 3. TOPLU SOĞURBANLIK HESABI ---
 # =========================================================================
 
 for file in image_files:
@@ -84,33 +112,33 @@ for file in image_files:
     if image is None:
         continue
 
-    # Spatial alignment: Resize reference blank to match sample dimensions if resolution differs
+    # Boyut farklıysa kör görüntü örneğin boyutuna yeniden örneklenir (hizalama değildir)
     if blank_buffer.shape[:2] != image.shape[:2]:
         blank = cv2.resize(blank_buffer, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_AREA)
     else:
         blank = blank_buffer.copy()
 
     # ---------------------------------------------------------------------
-    # A. Preprocessing: Gaussian Spatial Filtering
+    # A. Ön işlem: 5×5 Gauss filtresi
     # ---------------------------------------------------------------------
-    # Smooth both sample and blank images to eliminate high-frequency spatial noise
+    # Örnek ve kör görüntüye aynı filtre uygulanır
     image = cv2.GaussianBlur(image, BLUR_KERNEL, 0)
     blank = cv2.GaussianBlur(blank, BLUR_KERNEL, 0)
 
     # ---------------------------------------------------------------------
-    # B. Spectral Channel Isolation: Green Channel (577 nm Peak)
+    # B. Yeşil kanal soğurbanlığı
     # ---------------------------------------------------------------------
-    # OpenCV loads images in BGR format -> Index 1 corresponds to Green channel
+    # OpenCV BGR sırasıyla okur; indeks 1 = yeşil kanal
     blank_green = blank[:, :, 1].astype(np.float32)
     sample_green = image[:, :, 1].astype(np.float32)
 
-    # Pixel-wise Optical Absorbance calculation via Beer-Lambert Law
+    # Piksel bazında A = −log₁₀[(I + ε)/(I₀ + ε)], sonra tüm görüntünün ortalaması
     ratio_green = (sample_green + EPSILON) / (blank_green + EPSILON)
     log_absorbance_green = -np.log10(ratio_green)
     mean_log_absorbance_green = np.mean(log_absorbance_green)
 
     # ---------------------------------------------------------------------
-    # C. Broad Spectrum Analysis: Grayscale Intensity
+    # C. Gri ton soğurbanlığı (aynı hesap, gri ton görüntüde)
     # ---------------------------------------------------------------------
     blank_gray = cv2.cvtColor(blank, cv2.COLOR_BGR2GRAY).astype(np.float32)
     sample_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -120,11 +148,11 @@ for file in image_files:
     mean_log_absorbance_gray = np.mean(log_absorbance_gray)
 
     # ---------------------------------------------------------------------
-    # D. Metadata Parsing & Data Logging
+    # D. Derişimin dosya adından okunması ve sonuçların kaydı
     # ---------------------------------------------------------------------
     base_name = os.path.splitext(os.path.basename(file))[0]
 
-    # Parse numerical concentration from filename (assumes filename indicates numeric concentration)
+    # Dosya adı doğrudan sayı olmalı (ör. '37.5'); değilse NaN
     try:
         concentration = float(base_name)
     except ValueError:
@@ -141,9 +169,9 @@ for file in image_files:
     })
 
     # ---------------------------------------------------------------------
-    # E. Spatial Absorbance Visualization Map Generation
+    # E. Görsel kontrol için soğurbanlık haritaları
     # ---------------------------------------------------------------------
-    # Normalize log-absorbance maps to 8-bit dynamic range [0, 255] for visual inspection
+    # Harita kendi en büyük değerine göre 0–255'e ölçeklenir (yalnız görsel amaçlı)
     absorbance_green_img = np.clip(
         log_absorbance_green * 255.0 / (log_absorbance_green.max() + EPSILON), 0, 255
     ).astype(np.uint8)
@@ -155,13 +183,13 @@ for file in image_files:
     cv2.imwrite(os.path.join(output_dir, f"{base_name}_gray_log_absorbance.jpg"), absorbance_gray_img)
 
 # =========================================================================
-# --- 4. DATASET SORTING & EXCEL EXPORT ---
+# --- 4. SIRALAMA VE EXCEL'E YAZMA ---
 # =========================================================================
 
 if not results:
     print("[WARNING] No valid sample images were processed.")
 else:
-    # Compile results and sort dataset by concentration in descending order
+    # Derişime göre azalan sırada
     df = pd.DataFrame(results).sort_values("Concentration (uM)", ascending=False)
 
     output_excel = os.path.join(directory, "abs_conversion.xlsx")

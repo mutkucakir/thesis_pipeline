@@ -1,23 +1,74 @@
+# -*- coding: utf-8 -*-
 """
-Longitudinal Thermal Image & Spatial Matrix Similarity Analysis Pipeline
-------------------------------------------------------------------------
-This script performs quantitative multi-metric similarity analysis across 
-longitudinal timepoint pairs (t0 vs t1, t0 vs t2, t1 vs t2) using raw thermal 
-floating-point matrices (.npy) or grayscale thermal ROI images (.png/.jpg).
+===============================================================================
+ TERMAL SICAKLIK MATRİSLERİNİN ZAMAN NOKTALARI ARASINDA KARŞILAŞTIRILMASI
+===============================================================================
 
-Pipeline Features:
-  1. Subject-level 8-bit dynamic scaling to preserve thermal spatial contrast.
-  2. Multi-dimensional similarity extraction across spatial, structural, frequency,
-     information-theoretic, and texture domains.
-  3. Structural feature extraction via GLCM descriptors and Bresenham Line Profile (Zeta) metrics.
-  4. Automated data sorting and structured export to Excel (.xlsx).
+ AMAÇ
+   Thermal_RGB_to_Temperature.py ile elde edilen ROI sıcaklık matrisleri
+   (.npy, °C) her hayvan için zaman noktası çiftleri arasında (t0–t1,
+   t0–t2, t1–t2) karşılaştırılır. Sonuçlar thermal_stat_analysis.py ile
+   gruplar arasında test edilir.
+
+ ÖN İŞLEM
+   1. .npy matrislerdeki NaN (arka plan) 0'a çevrilir. Sıcaklıklar 0 °C'nin
+      üzerinde olduğu için 0 değeri arka plan anlamına gelir. (.png/.jpg
+      girdi verilirse gri ton okunur.)
+   2. Hayvan bazında 8-bit ölçekleme: aynı hayvanın tüm zaman noktalarındaki
+      0'dan büyük piksellerin ortak en küçük ve en büyük değeri bulunur;
+      her zaman noktası bu ortak aralıkla 0–255'e ölçeklenir. Böylece
+      zaman noktaları arasındaki mutlak sıcaklık farkı 8-bit görüntüde
+      korunur. Arka plan 0 kalır. (Ortak en küçük değerdeki pikseller de 0'a
+      düşer.)
+   3. İki matris farklı boyuttaysa ikincisi birincinin boyutuna yeniden
+      örneklenir (doğrusal enterpolasyon). Görüntü hizalama yapılmaz.
+   4. Piksel düzeyi metrikler için ortak maske: iki zaman noktasında da
+      0'dan büyük pikseller. Bu betikte arka plan gerçekten dışlanır.
+
+ HESAPLANAN METRİKLER (her çift için)
+   Sıcaklık değerleri (°C, ortak maske) üzerinden:
+     RMSE, MAE, PSNR (veri aralığı = çiftin ortak sıcaklık aralığı),
+     Öklid, Bray-Curtis, kosinüs benzerliği,
+     Jaccard indeksi (iki matris de iki zaman noktasının birleşik
+     ortalamasıyla ikili hale getirilir),
+     Wasserstein uzaklığı (256 kutulu histogram),
+     KL(P‖Q), KL(Q‖P), Jensen-Shannon ıraksaması (her matrisin kendi
+     min–maks aralığında 256 kutulu histogramı)
+   8-bit görüntü üzerinden:
+     SSIM (pencere ≤ 7, tek sayı), pHash farkı, FSIM ve GMSD (piq kuruluysa),
+     karşılıklı bilgi (MI; ortak maskedeki 8-bit değerler, 256×256 kutu)
+   NMI = 2·MI / (H(A) + H(B)); MI 8-bit değerlerden, H(A) ve H(B) ise
+     sıcaklık değerlerinin histogramlarından hesaplanır.
+   DCT farkı: tüm sıcaklık matrisinin (arka plan 0 dahil) 2B DCT
+     katsayılarının ortalama mutlak farkı.
+   Doku: GLCM (uzaklık 1, açı 0°, 256 seviye; 0 seviyesi = arka plan
+     çıkarılır) kontrast, benzemezlik, homojenlik, enerji, korelasyon —
+     her iki zaman noktasının ham değerleri ve mutlak farkları.
+   Bresenham Zeta: her zaman noktası için ayrı hesaplanır (ham değerler
+     ve mutlak fark yazılır). Rastgele (tohum 42) nokta çiftleri arasındaki
+     doğrular boyunca şiddetin doğrusal enterpolasyondan ortalama mutlak
+     sapması; doğru sayısı piksellerin %5'i kadar, en az 100, en fazla 2000.
+
+ GİRDİ
+   Ayarlar bölümündeki klasörde her hayvan ve zaman noktası için bir dosya.
+   Ad biçimi: [IMG_<n>_]<grup><n>..._T<0|1|2>....npy
+   ('iskemi' ile başlayan adlar IR grubuna atanır.)
+
+ ÇIKTI
+   Tek Excel dosyası; her satır hayvan × zaman çifti. Zaman çiftine göre
+   sıralanır.
+
+ GEREKSİNİMLER
+   numpy, pandas, opencv-python, scikit-image, scipy, imagehash, pillow,
+   openpyxl; isteğe bağlı: torch, piq (FSIM/GMSD için)
+===============================================================================
 """
 
 import os
-import re
 import cv2
 import numpy as np
 import pandas as pd
+import re
 from skimage.metrics import structural_similarity as ssim
 from scipy.spatial.distance import euclidean, braycurtis, cosine, jaccard
 from scipy.stats import entropy, wasserstein_distance
@@ -27,10 +78,8 @@ import imagehash
 from PIL import Image
 from collections import defaultdict
 
-# =========================================================================
-# --- OPTIONAL PERCEPTUAL IMAGE QUALITY (PIQ) BACKEND ---
-# =========================================================================
-
+# --- GPU / PIQ KÜTÜPHANELERİ ---
+# torch ve piq kurulu değilse FSIM ve GMSD NaN olarak yazılır.
 try:
     import torch
     from piq import fsim as fsim_calc
@@ -38,30 +87,28 @@ try:
 
     HAS_PIQ = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[INFO] PyTorch backend initialized. Device allocated: {device}")
+    print(f"PyTorch aktif. Hesaplamalar şununla yapılacak: {device}")
 except ImportError:
     HAS_PIQ = False
-    print("[WARNING] 'piq' or 'torch' libraries not detected. FSIM and GMSD calculations bypassed.")
+    print("UYARI: 'piq' veya 'torch' kütüphaneleri bulunamadı. FSIM ve GMSD atlanacak.")
 
-# =========================================================================
-# --- CONFIGURATION & PLACEHOLDER DIRECTORIES ---
-# =========================================================================
+# =============================================================================
+# AYARLAR
+# =============================================================================
+directory = r"VERI_KLASORU"   # sıcaklık matrislerinin (.npy) bulunduğu klasör
+output_excel = os.path.join(directory, 'termal_karsilastirma_sonuclari.xlsx')
 
-# Set your local working directory containing thermal files
-directory = r"path/to/your/thermal_data_directory"
-output_excel = os.path.join(directory, 'FINAL_Thermal_Analysis_Results.xlsx')
-
-BASE_GROUPS = ['irp', 'ir', 'kontrol', 'p']
+BASE_GROUPS = ['irp', 'ir', 'kontrol', 'p']  # sıra önemli: 'irp', 'ir'den önce denenir
 TIMEPOINT_PAIRS = [('0', '1'), ('0', '2'), ('1', '2')]
 HIST_BINS = 256
 
-
-# =========================================================================
-# --- HELPER & FEATURE EXTRACTION FUNCTIONS ---
-# =========================================================================
+# =============================================================================
+# YARDIMCI FONKSİYONLAR
+# =============================================================================
 
 def get_base_group(group_subject):
-    """Parses subject name string to categorize into baseline experimental groups."""
+    """Hayvan kimliğinden grubu belirler ('irp3' → 'irp', 'iskemi2' → 'ir').
+    Tanınmazsa 'unknown' döner."""
     sub_lower = group_subject.lower()
     if sub_lower.startswith('iskemi'):
         return 'ir'
@@ -75,7 +122,8 @@ def get_base_group(group_subject):
 
 
 def load_and_prepare_image(filepath):
-    """Loads raw thermal array (.npy) or grayscale image (.png/.jpg) into float32 array."""
+    """.npy sıcaklık matrisini okur ve NaN'ları 0 yapar (arka plan).
+    Görüntü dosyası verilirse gri ton okunur."""
     if filepath.lower().endswith('.npy'):
         mat = np.load(filepath)
         mat = np.nan_to_num(mat, nan=0.0)
@@ -83,18 +131,18 @@ def load_and_prepare_image(filepath):
     else:
         img = cv2.imread(filepath, cv2.IMREAD_GRAYSCALE)
         if img is None:
-            raise FileNotFoundError(f"Failed to read image file at: {filepath}")
+            raise FileNotFoundError(f"Dosya okunamadı: {filepath}")
         return img.astype(float)
 
 
 def subject_scale_to_8bit(raw_matrices):
-    """
-    Normalizes raw floating-point thermal matrices across a subject's timepoints 
-    into a standardized 8-bit dynamic range [0, 255].
-    """
+    """Hayvan bazında 8-bit ölçekleme. Aynı hayvanın tüm zaman noktalarındaki
+    0'dan büyük piksellerin ortak min–maks değeriyle her matris 0–255'e
+    ölçeklenir; arka plan (0) 0 kalır. Tüm pikseller aynı değerdeyse doku
+    128'e atanır. Döndürür: {zaman: 8-bit görüntü}."""
     valid_pixels = [m[m > 0] for m in raw_matrices.values() if np.any(m > 0)]
 
-    if not valid_pixels:  # Empty/black image handling
+    if not valid_pixels:  # tüm görüntüler boşsa
         return {t: np.zeros_like(m, dtype=np.uint8) for t, m in raw_matrices.items()}
 
     subject_min = min(v.min() for v in valid_pixels)
@@ -113,9 +161,9 @@ def subject_scale_to_8bit(raw_matrices):
 
 
 def build_histogram_pdf(flat_array, bins=HIST_BINS):
-    """Computes normalized probability density function (PDF) from 1D array."""
-    if len(flat_array) == 0: 
-        return np.zeros(bins) + 1e-10
+    """Dizinin kendi min–maks aralığında 256 kutulu olasılık dağılımı;
+    sıfır kutulara 1e-10 eklenir."""
+    if len(flat_array) == 0: return np.zeros(bins) + 1e-10
     hist, _ = np.histogram(flat_array, bins=bins, range=(flat_array.min(), flat_array.max()))
     hist = hist.astype(float) + 1e-10
     hist /= hist.sum()
@@ -123,7 +171,8 @@ def build_histogram_pdf(flat_array, bins=HIST_BINS):
 
 
 def calc_mutual_information(valid_A, valid_B, bins=HIST_BINS):
-    """Computes Mutual Information (MI) using 2D joint histogram."""
+    """Ortak 2B histogramdan (256×256 kutu, verinin kendi aralığında)
+    karşılıklı bilgi: MI = Σ p(a,b) · ln[ p(a,b) / (p(a)·p(b)) ]"""
     hist_2d, _, _ = np.histogram2d(valid_A, valid_B, bins=bins)
     hist_2d = hist_2d.astype(float) + 1e-10
     pxy = hist_2d / hist_2d.sum()
@@ -134,7 +183,8 @@ def calc_mutual_information(valid_A, valid_B, bins=HIST_BINS):
 
 
 def calc_nmi(mi, valid_A, valid_B):
-    """Calculates Normalized Mutual Information (NMI)."""
+    """NMI = 2·MI / (H(A) + H(B)). Bu betikte H(A) ve H(B), MI'nin aksine
+    8-bit değerlerden değil sıcaklık değerlerinden hesaplanır."""
     p_hist_a = build_histogram_pdf(valid_A)
     p_hist_b = build_histogram_pdf(valid_B)
     hA = float(entropy(p_hist_a))
@@ -144,9 +194,9 @@ def calc_nmi(mi, valid_A, valid_B):
 
 
 def calc_wasserstein_histogram(valid_A, valid_B, bins=HIST_BINS):
-    """Calculates Wasserstein / Earth Mover's Distance between intensity distributions."""
-    if len(valid_A) == 0 or len(valid_B) == 0: 
-        return np.nan
+    """Wasserstein (Earth Mover's) uzaklığı: ortak [min, maks] aralığında
+    256 kutulu histogramlar üzerinden (birim: °C)."""
+    if len(valid_A) == 0 or len(valid_B) == 0: return np.nan
     val_min = min(valid_A.min(), valid_B.min())
     val_max = max(valid_A.max(), valid_B.max())
     hist_a, edges = np.histogram(valid_A, bins=bins, range=(val_min, val_max))
@@ -160,11 +210,8 @@ def calc_wasserstein_histogram(valid_A, valid_B, bins=HIST_BINS):
 
 
 def calc_glcm_features(image_8bit):
-    """
-    Extracts Gray-Level Co-occurrence Matrix (GLCM) texture descriptors:
-    Contrast, Dissimilarity, Homogeneity, Energy, and Correlation.
-    Zero-masks background level 0.
-    """
+    """GLCM doku özellikleri (uzaklık 1, açı 0°, 256 seviye, simetrik).
+    0 seviyesi (arka plan) çıkarılır. Hesaplanamazsa NaN döner."""
     glcm = graycomatrix(image_8bit, distances=[1], angles=[0], levels=256, symmetric=True, normed=False)
 
     glcm[0, :, :, :] = 0
@@ -185,30 +232,27 @@ def calc_glcm_features(image_8bit):
 
 
 def bresenham_line_algorithm(x0, y0, x1, y1):
-    """Generates discrete 2D point coordinates along a line using Bresenham's algorithm."""
+    """İki piksel arasındaki doğru üzerindeki tamsayı koordinatları
+    Bresenham algoritmasıyla üretir."""
     points = []
     dx, dy = abs(x1 - x0), abs(y1 - y0)
     sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
     err = dx - dy
     while True:
         points.append((x0, y0))
-        if x0 == x1 and y0 == y1: 
-            break
+        if x0 == x1 and y0 == y1: break
         e2 = 2 * err
-        if e2 > -dy: 
-            err -= dy
-            x0 += sx
-        if e2 < dx:  
-            err += dx
-            y0 += sy
+        if e2 > -dy: err -= dy; x0 += sx
+        if e2 < dx:  err += dx; y0 += sy
     return points
 
 
 def compute_bresenham_zeta_adaptive(roi_8bit, sample_fraction=0.05, seed=42):
-    """
-    Evaluates spatial line profile variation (Zeta metric) by sampling 
-    trajectories across valid tissue coordinates.
-    """
+    """Bresenham Zeta: 0'dan büyük piksellerden rastgele (tohum 42) seçilen
+    nokta çiftleri arasındaki doğrular boyunca şiddetin, uç noktaları
+    birleştiren doğrusal enterpolasyondan ortalama mutlak sapması; bu
+    sapmaların ortalaması döner. Doğru sayısı: piksellerin %5'i, en az 100,
+    en fazla 2000. 10'dan az geçerli piksel varsa NaN."""
     np.random.seed(seed)
     non_zero_pixels = np.argwhere(roi_8bit > 0)
     total_valid = len(non_zero_pixels)
@@ -228,10 +272,11 @@ def compute_bresenham_zeta_adaptive(roi_8bit, sample_fraction=0.05, seed=42):
         y0, x0 = int(sampled_pixels[i][0]), int(sampled_pixels[i][1])
         y1, x1 = int(sampled_pixels[i + 1][0]), int(sampled_pixels[i + 1][1])
 
-        if x0 == x1 and y0 == y1: 
-            continue
+        if x0 == x1 and y0 == y1: continue
 
         line = bresenham_line_algorithm(x0, y0, x1, y1)
+
+        # Doğru boyunca şiddetler (doğru, arka plan piksellerinden de geçebilir)
         intensities = [roi_8bit[y, x] for x, y in line]
 
         if len(intensities) > 1:
@@ -242,7 +287,9 @@ def compute_bresenham_zeta_adaptive(roi_8bit, sample_fraction=0.05, seed=42):
 
 
 def organize_filenames(folder):
-    """Organizes files into nested subject-timepoint dictionaries using RegEx."""
+    """Dosyaları hayvan ve zaman noktasına göre gruplar:
+    organized[hayvan][zaman] = dosya_adı. Aynı hayvan/zaman için birden
+    fazla dosya varsa sonuncusu kullanılır."""
     organized = defaultdict(dict)
     pattern = re.compile(
         r'^(?:IMG_\d+_)?(?P<group>[a-zA-Z]+\d*).*_T(?P<time>[012]).*\.(npy|png|jpg|jpeg|bmp)$',
@@ -257,32 +304,33 @@ def organize_filenames(folder):
     return organized
 
 
-# =========================================================================
-# --- MAIN BATCH PROCESSING LOOP ---
-# =========================================================================
-
-print("[INFO] Step 1: Scanning directory and initiating thermal similarity analysis...")
+# =============================================================================
+# ANA DÖNGÜ
+# =============================================================================
+print("Adım 1: Klasör taranıyor ve Zırhlı Termal analiz başlıyor...")
 organized_files = organize_filenames(directory)
 results = []
 
 for subj, time_files in organized_files.items():
     group = get_base_group(subj)
 
+    # Hayvanın tüm zaman noktalarının sıcaklık matrisleri
     raw_matrices = {}
     for t in ['0', '1', '2']:
         if t in time_files:
             f_path = os.path.join(directory, time_files[t])
             try:
                 raw_matrices[t] = load_and_prepare_image(f_path)
-            except FileNotFoundError:
+            except FileNotFoundError as e:
                 pass
 
     if not raw_matrices:
         continue
 
+    # Hayvan bazında ortak aralıkla 8-bit ölçekleme
     img8_dict = subject_scale_to_8bit(raw_matrices)
 
-    # Pre-calculate individual raw Zeta metrics per timepoint
+    # Zeta her zaman noktası için bir kez hesaplanır
     zeta_values = {}
     for t in ['0', '1', '2']:
         zeta_values[t] = compute_bresenham_zeta_adaptive(img8_dict[t]) if t in img8_dict else np.nan
@@ -296,7 +344,7 @@ for subj, time_files in organized_files.items():
         imgA_8bit = img8_dict[t1]
         imgB_8bit = img8_dict[t2]
 
-        # Spatial resolution alignment if dimensions differ
+        # Boyutlar farklıysa B, A'nın boyutuna yeniden örneklenir
         if matA.shape != matB.shape:
             matB = cv2.resize(matB, (matA.shape[1], matA.shape[0]), interpolation=cv2.INTER_LINEAR)
             imgB_8bit = cv2.resize(imgB_8bit, (imgA_8bit.shape[1], imgA_8bit.shape[0]), interpolation=cv2.INTER_LINEAR)
@@ -304,7 +352,7 @@ for subj, time_files in organized_files.items():
         matA_flat = matA.flatten().astype(float)
         matB_flat = matB.flatten().astype(float)
 
-        # Intersection mask of non-zero tissue pixels
+        # Ortak maske: iki zaman noktasında da arka plan olmayan pikseller
         common_mask = (matA_flat > 0) & (matB_flat > 0)
         valid_A = matA_flat[common_mask]
         valid_B = matB_flat[common_mask]
@@ -312,23 +360,24 @@ for subj, time_files in organized_files.items():
         if len(valid_A) < 2:
             continue
 
+        # Sıcaklık değerlerinin olasılık dağılımları (KL ve JS için)
         p_hist = build_histogram_pdf(valid_A)
         q_hist = build_histogram_pdf(valid_B)
 
-        # Pixel-wise intensity metrics
+        # Piksel düzeyi metrikler (°C)
         mse = float(np.mean((valid_A - valid_B) ** 2))
         rmse = float(np.sqrt(mse))
         mae = float(np.mean(np.abs(valid_A - valid_B)))
 
+        # PSNR: veri aralığı = çiftteki en yüksek − en düşük sıcaklık
         data_range = float(max(valid_A.max(), valid_B.max()) - min(valid_A.min(), valid_B.min()))
         psnr = float(20 * np.log10(data_range / np.sqrt(mse))) if mse > 0 and data_range > 0 else float('inf')
 
-        # SSIM calculation with adaptive window size
+        # SSIM: pencere boyutu küçük ROI'ye uyarlanır (≤ 7, tek sayı)
         min_dim = min(imgA_8bit.shape[0], imgA_8bit.shape[1])
         if min_dim >= 3:
             win_size = min(7, min_dim)
-            if win_size % 2 == 0: 
-                win_size -= 1
+            if win_size % 2 == 0: win_size -= 1
             ssim_val = float(ssim(imgA_8bit, imgB_8bit, data_range=255, win_size=win_size))
         else:
             ssim_val = np.nan
@@ -336,17 +385,18 @@ for subj, time_files in organized_files.items():
         euc_dist = float(euclidean(valid_A, valid_B))
         bray_dist = float(braycurtis(valid_A + 1e-10, valid_B + 1e-10))
 
-        # Perceptual Hash difference
+        # Algısal özet (perceptual hash) farkı: Hamming uzaklığı
         hashA = imagehash.phash(Image.fromarray(imgA_8bit))
         hashB = imagehash.phash(Image.fromarray(imgB_8bit))
         phash_diff = int(hashA - hashB)
 
-        # Information-theoretic metrics
+        # Dağılım metrikleri
         kl_pq = float(entropy(p_hist, q_hist))
         kl_qp = float(entropy(q_hist, p_hist))
-        js_div = float(jensenshannon(p_hist, q_hist) ** 2)
+        js_div = float(jensenshannon(p_hist, q_hist) ** 2)  # JS uzaklığının karesi
         wasser_dist = calc_wasserstein_histogram(valid_A, valid_B)
 
+        # MI ortak maskedeki 8-bit değerlerden
         valid_A_8bit = imgA_8bit.flatten()[common_mask]
         valid_B_8bit = imgB_8bit.flatten()[common_mask]
 
@@ -355,7 +405,7 @@ for subj, time_files in organized_files.items():
 
         cos_sim = float(1 - cosine(valid_A + 1e-10, valid_B + 1e-10))
 
-        # Binary Jaccard Index based on mean thresholding
+        # Jaccard: eşik, iki zaman noktasının birleşik ortalaması
         combined_threshold = float(np.mean(np.concatenate([valid_A, valid_B])))
         maskA = (valid_A >= combined_threshold).astype(int)
         maskB = (valid_B >= combined_threshold).astype(int)
@@ -366,12 +416,12 @@ for subj, time_files in organized_files.items():
         else:
             jaccard_idx = float(1 - jaccard(maskA, maskB))
 
-        # Discrete Cosine Transform (DCT) frequency difference
+        # DCT farkı: tüm matris (arka plan 0 dahil)
         dctA = cv2.dct(np.float32(matA))
         dctB = cv2.dct(np.float32(matB))
         dct_diff = float(np.mean(np.abs(dctA - dctB)))
 
-        # PyTorch PIQ Perceptual Quality Metrics
+        # FSIM ve GMSD (8-bit görüntü, 0–1 aralığına bölünerek)
         fsim_score, gmsd_score = np.nan, np.nan
         if HAS_PIQ:
             try:
@@ -382,7 +432,7 @@ for subj, time_files in organized_files.items():
             except Exception:
                 pass
 
-        # Texture Descriptors (GLCM)
+        # Doku metrikleri
         contA, dissA, homA, enerA, corrA = calc_glcm_features(imgA_8bit)
         contB, dissB, homB, enerB, corrB = calc_glcm_features(imgB_8bit)
 
@@ -434,17 +484,17 @@ for subj, time_files in organized_files.items():
         }
         results.append(res_dict)
 
-# =========================================================================
-# --- EXCEL REPORT EXPORT & DATASET SORTING ---
-# =========================================================================
-
+# =============================================================================
+# EXCEL'E KAYDETME
+# =============================================================================
 if results:
-    print(f"\n[INFO] Step 2: Exporting {len(results)} thermal comparison records to Excel...")
+    print(f"\nAdım 2: {len(results)} satır sonuç Excel'e yazılıyor...")
     df = pd.DataFrame(results)
 
-    # Categorical sorting by timepoint comparison
+    # Zaman çiftine göre sıralama
     df = df.sort_values(by='Timepoint Comparison')
 
+    # Sütun sırası
     column_order = [
         'Group_Subject', 'Group', 'Timepoint Comparison',
         'SSIM', 'RMSE',
@@ -463,11 +513,7 @@ if results:
 
     column_order = [c for c in column_order if c in df.columns]
     df = df[column_order]
-    
-    # Precision rounding for numerical stability
-    df = df.round(6)
-    
     df.to_excel(output_excel, index=False)
-    print(f"\n Master Thermal Analysis Completed Successfully. Output saved to:\n   '{output_excel}'")
+    print(f"\n✅ MASTER TERMAL ANALİZ TAMAMLANDI! Sonuçlar kaydedildi:\n   {output_excel}")
 else:
-    print("\n[WARNING] No matching image/matrix pairs detected. Check directory path and file nomenclature.")
+    print("\nUYARI: Eşleşen hiçbir dosya çifti bulunamadı. Klasör yolunu ve dosya isimlerini kontrol et.")
