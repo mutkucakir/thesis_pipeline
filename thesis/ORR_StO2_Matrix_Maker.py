@@ -54,9 +54,9 @@ import numpy as np
 import os
 
 # --- 1. AYARLAR ---
-ham_goruntu_yolu = r"VERI_KLASORU"   # ROI görüntülerinin bulunduğu klasör
-cikti_yolu = r"CIKTI_KLASORU"        # haritaların yazılacağı klasör
-BIN_FACTOR = 2                       # NADH/FAD için binning katsayısı (2 → 2×2)
+ham_goruntu_yolu = r"C:\Users\Fizyoloji-HP\Desktop\demo int 2"  # ROI görüntülerinin bulunduğu klasör
+cikti_yolu = r"C:\Users\Fizyoloji-HP\Desktop\mapss"  # haritaların yazılacağı klasör
+BIN_FACTOR = 2  # NADH/FAD için binning katsayısı (2 → 2×2)
 
 if not os.path.exists(cikti_yolu):
     os.makedirs(cikti_yolu)
@@ -83,11 +83,16 @@ def apply_binning(matrix, bin_size=BIN_FACTOR):
 
 
 # --- 2. FONKSİYONLAR ---
+def find_matching_files(all_files, subj, tp, keyword):
+    """Hem 'irp3_nadh_t1_ROI...' hem de 'irp3_t1_nadh_ROI...' formatlarını yakalar."""
+    p1 = f"{subj}_{keyword}_{tp}_ROI"
+    p2 = f"{subj}_{tp}_{keyword}_ROI"
+    return [f for f in all_files if f.startswith(p1) or f.startswith(p2)]
 # NADH ve FAD fonksiyonlarında binning varsayılan olarak açıktır.
-def get_average_matrix_nadh(path, prefix, all_files, binning=True):
+def get_average_matrix_nadh(path, subj, tp, all_files, binning=True):
     """NADH matrisi: 3×3 medyan filtre sonrası mavi kanal (BGR'de indeks 0).
     Aynı önekli tüm ROI dosyalarının piksel ortalaması döner; dosya yoksa None."""
-    target_files = [f for f in all_files if f.startswith(f"{prefix}_nadh_ROI")]
+    target_files = find_matching_files(all_files, subj, tp, "nadh")
     if not target_files: return None
     matrices = []
     for f in target_files:
@@ -102,10 +107,10 @@ def get_average_matrix_nadh(path, prefix, all_files, binning=True):
     return np.mean(matrices, axis=0) if matrices else None
 
 
-def get_average_matrix_fad(path, prefix, all_files, binning=True):
+def get_average_matrix_fad(path, subj, tp, all_files, binning=True):
     """FAD matrisi: 3×3 medyan filtre sonrası (yeşil + mavi) / 2.
     Aynı önekli tüm ROI dosyalarının piksel ortalaması döner; dosya yoksa None."""
-    target_files = [f for f in all_files if f.startswith(f"{prefix}_fad_ROI")]
+    target_files = find_matching_files(all_files, subj, tp, "fad")
     if not target_files: return None
     matrices = []
     for f in target_files:
@@ -121,11 +126,11 @@ def get_average_matrix_fad(path, prefix, all_files, binning=True):
 
 
 # Oksi/deoksi fonksiyonunda binning varsayılan olarak kapalıdır (StO2 doğal çözünürlükte).
-def get_average_matrix_grayscale(path, prefix, keyword, all_files, binning=False):
+def get_average_matrix_grayscale(path, subj, tp, keyword, all_files, binning=False):
     """Oksi ve deoksi görüntüleri gri tonlu okunur (OpenCV: 0,299R + 0,587G +
     0,114B), 3×3 medyan filtre uygulanır. Aynı önekli ROI'lerin piksel
     ortalaması döner; dosya yoksa None."""
-    target_files = [f for f in all_files if f.startswith(f"{prefix}_{keyword}_ROI")]
+    target_files = find_matching_files(all_files, subj, tp, keyword)
     if not target_files: return None
     matrices = []
 
@@ -146,59 +151,55 @@ def get_average_matrix_grayscale(path, prefix, keyword, all_files, binning=False
 
 # --- 3. ANA DÖNGÜ ---
 all_files = os.listdir(ham_goruntu_yolu)
-# Hayvan kimliği: dosya adında ilk '_t'den önceki kısım (ör. 'irp3_t1_...' → 'irp3')
-subjects = sorted(list(set([f.split('_t')[0] for f in all_files if '_t' in f])))
+# Hayvan kimliği: dosya adındaki ilk '_' öncesi kısım (ör. 'irp3_nadh_t1_...' → 'irp3')
+subjects = sorted(list(set([
+    f.split('_')[0] for f in all_files
+    if f.lower().endswith(('.png', '.tif', '.tiff', '.jpg')) and '_' in f
+])))
 
-THRESHOLD_ORR = 0.1      # floresans kanalları için alt şiddet eşiği
-THRESHOLD_STO2 = 3.0     # yansıma kanalları için alt şiddet eşiği
-UPPER_THRESHOLD = 250.0  # doygun (aşırı pozlanmış) pikselleri dışlayan üst eşik
+THRESHOLD_ORR = 0.1
+THRESHOLD_STO2 = 3.0
+UPPER_THRESHOLD = 250.0
+
+kaydedilen_sayisi = 0
 
 for subj in subjects:
     for tp in ['t0', 't1', 't2']:
         prefix = f"{subj}_{tp}"
 
-        # =================================================================
-        # --- StO2 HESABI (binning yok, doğal çözünürlük) ---
-        # =================================================================
-        hbo2_avg = get_average_matrix_grayscale(ham_goruntu_yolu, prefix, "oksi", all_files, binning=False)
-        dhb_avg = get_average_matrix_grayscale(ham_goruntu_yolu, prefix, "deoksi", all_files, binning=False)
+        # --- StO2 HESABI ---
+        hbo2_avg = get_average_matrix_grayscale(ham_goruntu_yolu, subj, tp, "oksi", all_files, binning=False)
+        dhb_avg = get_average_matrix_grayscale(ham_goruntu_yolu, subj, tp, "deoksi", all_files, binning=False)
 
         if hbo2_avg is not None and dhb_avg is not None:
-            # Geçerli piksel: iki görüntü de alt eşiğin üstünde ve doygun değil
             valid_mask_sto2 = (
-                    (hbo2_avg > THRESHOLD_STO2) &
-                    (dhb_avg > THRESHOLD_STO2) &
-                    (hbo2_avg < UPPER_THRESHOLD) &
-                    (dhb_avg < UPPER_THRESHOLD)
+                (hbo2_avg > THRESHOLD_STO2) &
+                (dhb_avg > THRESHOLD_STO2) &
+                (hbo2_avg < UPPER_THRESHOLD) &
+                (dhb_avg < UPPER_THRESHOLD)
             )
-            # StO2 = I_oksi / (I_oksi + I_deoksi); maske dışı pikseller 0 kalır
             denom_sto2 = hbo2_avg + dhb_avg
             sto2 = np.zeros_like(hbo2_avg)
             np.divide(hbo2_avg, denom_sto2, out=sto2, where=valid_mask_sto2)
             matrix_saver(sto2, f"{prefix}_StO2_map")
+            kaydedilen_sayisi += 1
 
-        # =================================================================
-        # --- ORR HESABI (2×2 binning) ---
-        # =================================================================
-        fad_avg = get_average_matrix_fad(ham_goruntu_yolu, prefix, all_files, binning=True)
-        nadh_avg = get_average_matrix_nadh(ham_goruntu_yolu, prefix, all_files, binning=True)
+        # --- ORR HESABI ---
+        fad_avg = get_average_matrix_fad(ham_goruntu_yolu, subj, tp, all_files, binning=True)
+        nadh_avg = get_average_matrix_nadh(ham_goruntu_yolu, subj, tp, all_files, binning=True)
 
         if fad_avg is not None and nadh_avg is not None:
-            # Geçerli piksel: FAD ya da NADH alt eşiğin üstünde, ikisi de doygun değil
             valid_mask_orr = (
-                    ((fad_avg > THRESHOLD_ORR) | (nadh_avg > THRESHOLD_ORR)) &
-                    (fad_avg < UPPER_THRESHOLD) &
-                    (nadh_avg < UPPER_THRESHOLD)
+                ((fad_avg > THRESHOLD_ORR) | (nadh_avg > THRESHOLD_ORR)) &
+                (fad_avg < UPPER_THRESHOLD) &
+                (nadh_avg < UPPER_THRESHOLD)
             )
-
-            # Maske dışı pikseller 0'a çekilir
             nadh_safe = np.zeros_like(nadh_avg)
             fad_safe = np.zeros_like(fad_avg)
 
             nadh_safe[valid_mask_orr] = nadh_avg[valid_mask_orr]
             fad_safe[valid_mask_orr] = fad_avg[valid_mask_orr]
 
-            # ORR = FAD / (FAD + NADH + ε); ε sıfıra bölmeyi önler
             epsilon = 1e-8
             denom_orr = fad_safe + nadh_safe + epsilon
 
@@ -208,5 +209,6 @@ for subj in subjects:
             matrix_saver(orr, f"{prefix}_ORR_map")
             matrix_saver(nadh_safe, f"{prefix}_NADH_map")
             matrix_saver(fad_safe, f"{prefix}_FAD_map")
+            kaydedilen_sayisi += 3
 
-print("✅ Analiz Tamamlandı: StO2 orijinal boyutta, ORR haritaları ise 2x2 Binning ile kaydedildi.")
+print(f"✅ Analiz Tamamlandı: Toplam {kaydedilen_sayisi} harita seti '{cikti_yolu}' klasörüne kaydedildi.")

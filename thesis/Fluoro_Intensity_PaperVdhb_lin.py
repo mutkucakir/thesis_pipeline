@@ -1,8 +1,8 @@
 """
 Optical Imaging ROI Processing & Quantitative Concentration Analysis Pipeline
 -----------------------------------------------------------------------------
-This script processes optical Region of Interest (ROI) images to extract raw channel 
-intensities, computes optical absorbance/density using reference blank values, and 
+This script processes optical Region of Interest (ROI) images to extract raw channel
+intensities, computes optical absorbance/density using reference blank values, and
 applies fluorophore- and chromophore-specific calibration equations (Power Law Models)
 to quantify absolute concentrations (in uM) for:
   - Oxy-hemoglobin (HbO2) [Power Law model: I_HbO2 = 0.1156 * C^0.3379, R^2=0.9981]
@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 import tkinter as tk
 from tkinter import filedialog
-from natsort import natsorted
+from natsort import natsorted, natsort_keygen
 import re
 
 # =========================================================================
@@ -157,57 +157,31 @@ def calibrate_value(fluor_type, intensity, absorbance=None):
 # =========================================================================
 # --- 3. FILENAME PARSING & METADATA EXTRACTION ---
 # =========================================================================
-
 def parse_filename(filename):
-    """
-    Parses ROI image filenames using Regular Expressions (RegEx) to extract experimental metadata:
-    Subject/Group ID, Timepoint, Target Biomolecule, and ROI Index.
-    """
-    norm_filename = filename.lower().replace('-', '_').replace(',', '_')
+    norm_filename = os.path.splitext(filename)[0].lower().replace('-', '_').replace(',', '_')
+
+    # Bilinen tüm analit isimleri ve alias'lar
+    analytes = r'(?:nadh\d*|fad\d*|oksi\d*|deoksi\d*|577|550|ndh|nasdh)'
 
     patterns = [
-        r'(.+)_t(\d+)_((?:nadh|fad|oksi|deoksi)\d*)_roi(\d+)',
-        r'(.+)_((?:nadh|fad|oksi|deoksi)\d*)_t(\d+)_roi(\d+)',
-        r'(.+)_((?:nadh|fad|oksi|deoksi)\d*)_roi(\d+)',
-        r'(.+)_t(\d+)_nadh_roi(\d+)',
-        r'nadh_ir(\d+)_t(\d+)_roi(\d+)'
+        rf'^(?P<group>.+?)_t(?P<tp>\d+)_(?P<analyte>{analytes})_roi(?P<roi>\d+)$',
+        rf'^(?P<group>.+?)_(?P<analyte>{analytes})_t(?P<tp>\d+)_roi(?P<roi>\d+)$',
+        rf'^(?P<group>.+?)_(?P<analyte>{analytes})_roi(?P<roi>\d+)$',
     ]
 
-    for pattern in patterns:
-        match = re.search(pattern, norm_filename)
+    for idx, pat in enumerate(patterns):
+        match = re.match(pat, norm_filename)
         if match:
-            groups = match.groups()
-
-            if len(groups) == 4:
-                if pattern == patterns[0]:
-                    group_name, time_point, fluor_type_raw, roi_number = groups
-                elif pattern == patterns[1]:
-                    group_name, fluor_type_raw, time_point, roi_number = groups
-            elif len(groups) == 3:
-                if pattern == patterns[2]:
-                    group_name, fluor_type_raw, roi_number = groups
-                    time_point = '0'
-                elif pattern == patterns[3]:
-                    group_name, time_point, roi_number = groups
-                    fluor_type_raw = 'nadh'
-                elif pattern == patterns[4]:
-                    group_number, time_point, roi_number = groups
-                    group_name = f'ir{group_number}'
-                    fluor_type_raw = 'nadh'
-            else:
-                continue
-
-            time_point_std = f"T{time_point}"
-            fluor_type_std = TYPE_MAPPING.get(fluor_type_raw, fluor_type_raw).lower()
-
-            if 'deoksi' in fluor_type_std:
-                fluor_type_std = 'deoksi'
-
+            d = match.groupdict()
+            fluor_raw = d['analyte']
+            fluor_std = TYPE_MAPPING.get(fluor_raw, fluor_raw).lower()
+            if 'deoksi' in fluor_std:
+                fluor_std = 'deoksi'
             return {
-                "group_name": group_name,
-                "time_point": time_point_std,
-                "fluor_type": fluor_type_std,
-                "roi_number": roi_number
+                "group_name": d['group'],
+                "time_point": f"T{d.get('tp', '0')}",
+                "fluor_type": fluor_std,
+                "roi_number": d['roi']
             }
     return None
 
@@ -270,7 +244,12 @@ for roi_file in natsorted(os.listdir(roi_folder)):
     b_channel, g_channel, r_channel = cv2.split(img)
 
     # Binary segmentation mask: Exclude zero-intensity background pixels (g_channel > 0)
-    mask = g_channel > 0
+    if fluor_type_standard.lower() == 'nadh':
+        mask = b_channel > 0
+    elif fluor_type_standard.lower() == 'fad':
+        mask = (g_channel > 0) | (b_channel > 0)
+    else:
+        mask = g_channel > 0
     if np.sum(mask) == 0:
         continue
 
@@ -400,11 +379,11 @@ if not results:
     print("[WARNING] No valid ROI data were processed.")
 else:
     df = pd.DataFrame(results)
-    
-    # Sort dataset logically: Subject ID -> Time Point -> Analyte -> ROI Index
+
     output_df = df.sort_values(
-        by=['Group Identifier / Subject ID', 'Time Point', 'Analyte / Parameter', 'ROI Name']
+        by=['Group Identifier / Subject ID', 'Time Point', 'Analyte / Parameter', 'ROI Name'],
+        key=natsort_keygen()
     )
-    
+
     output_df.to_excel(output_excel, index=False)
     print(f"\n Process Completed Successfully. Consolidated dataset saved to:\n{output_excel}")
