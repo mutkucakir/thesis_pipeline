@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
 """
 ===============================================================================
- TERMAL GÖRÜNTÜLERDEN 40×40 PİKSEL ROI SEÇİMİ
+ TERMAL GÖRÜNTÜLERDEN 30×30 PİKSEL ROI SEÇİMİ
 ===============================================================================
 
  AMAÇ
    Termal kameranın renkli (sözde renk) görüntülerinden karaciğer yüzeyinde
-   sabit boyutlu 40×40 piksellik bir ROI seçilir ve kaydedilir. Kaydedilen
+   sabit boyutlu 30×30 piksellik bir ROI seçilir ve kaydedilir. Kaydedilen
    ROI'ler Thermal_RGB_to_Temperature.py ile sıcaklık matrisine çevrilir.
 
  KULLANIM
    1. "Select Images" ile termal görüntüler seçilir (birden fazla seçilebilir).
    2. "Run ROI Selection" ile görüntüler sırayla açılır.
    3. Her görüntüde:
-        Tıklama → 40×40 kutu tıklanan noktaya ortalanır (kırmızı çerçeve);
+        Tıklama → 30×30 kutu tıklanan noktaya ortalanır (kırmızı çerçeve);
                   yeniden tıklanırsa kutu yer değiştirir
         Enter   → ROI kaydedilir ve sonraki görüntüye geçilir
         Pencereyi kapatmak → görüntü kaydedilmeden atlanır
@@ -21,13 +21,13 @@
 
  ÖNEMLİ
    - ROI görüntü kenarına taşarsa kenara yaslanmaz, kırpılır; bu durumda
-     kaydedilen ROI 40×40'tan küçük olur. Kutu kenardan en az 20 piksel
+     kaydedilen ROI 30×30'tan küçük olur. Kutu kenardan en az 20 piksel
      içeride seçilmelidir.
    - ROI, orijinal renkli görüntüden işlem uygulanmadan kesilir.
 
  ÇIKTI
-   Betiğin çalıştığı klasörün bir üstündeki 'output_rois_40x40' klasörüne:
-     <görüntü_adı>_<üst_klasör_adı>_roi_40x40.<uzantı>
+   Betiğin çalıştığı klasörün bir üstündeki 'output_rois_30×30' klasörüne:
+     <görüntü_adı>_<üst_klasör_adı>_roi_30×30.<uzantı>
    Üst klasör adındaki boşluk ve tireler '_' ile değiştirilir.
 
  GEREKSİNİMLER
@@ -51,7 +51,7 @@ class LiverGrabCutApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Liver ROI Extractor (40x40 Fixed)")
+        self.root.title("Liver ROI Extractor (30×30 Fixed)")
 
         # Ana pencere tam ekran açılır
         self.root.state("zoomed")
@@ -59,7 +59,7 @@ class LiverGrabCutApp:
         self.file_paths = []
         tk.Button(root, text="Select Images", command=self.load_images).pack(pady=10)
         tk.Button(root, text="Run ROI Selection", command=self.process_images).pack(pady=10)
-        self.save_dir = "../output_rois_40x40"  # çıktı klasörü (betiğe göre göreli)
+        self.save_dir = "../output_rois_30×30"  # çıktı klasörü (betiğe göre göreli)
         os.makedirs(self.save_dir, exist_ok=True)
         self.current_image_index = 0
 
@@ -100,11 +100,11 @@ class LiverGrabCutApp:
             roi_window = tk.Toplevel(self.root)
             # ROI penceresi de tam ekran açılır
             roi_window.state("zoomed")
-            roi_window.title(f"Click center, press ENTER to save 40x40 ROI: {filename}")
+            roi_window.title(f"Click center, press ENTER to save 30×30 ROI: {filename}")
 
             FixedROISelector(roi_window, img, filename, self.save_dir, self.on_roi_complete, sanitized_folder_name)
         else:
-            messagebox.showinfo("Done", f"Processed all images. 40x40 ROIs saved in '{self.save_dir}'.")
+            messagebox.showinfo("Done", f"Processed all images. 30×30 ROIs saved in '{self.save_dir}'.")
             self.root.quit()
 
     def on_roi_complete(self):
@@ -114,7 +114,7 @@ class LiverGrabCutApp:
 
 
 class FixedROISelector:
-    """Tek görüntü için 40×40 ROI seçim penceresi."""
+    """Tek görüntü için 30×30 ROI seçim penceresi."""
 
     def __init__(self, root, image, filename, save_dir, on_complete_callback, folder_suffix):
         self.root = root
@@ -124,7 +124,7 @@ class FixedROISelector:
         self.save_dir = save_dir
         self.on_complete_callback = on_complete_callback
         self.folder_suffix = folder_suffix
-        self.roi_size = 40          # ROI kenar uzunluğu (piksel)
+        self.roi_size = 30          # ROI kenar uzunluğu (piksel)
         self.rect_patch = None
         self.last_roi_coords = None
 
